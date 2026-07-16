@@ -58,3 +58,9 @@ python/venv/*
 
 # Claude Code local settings
 .claude/
+
+# Redis data
+redisdata/
+
+# Plans
+**/PLAN.md

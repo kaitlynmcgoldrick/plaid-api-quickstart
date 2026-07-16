@@ -14,3 +14,11 @@ How it works:
 - The session ID is sent to the browser as an HttpOnly, SameSite=Lax cookie — the token itself is never exposed to the frontend
 - On subsequent requests, the session cookie is validated and the token is retrieved from Redis automatically
 
+## Start up
+
+### Backend
+
+`docker-compose up`
+`npm install`
+`npm start`
+

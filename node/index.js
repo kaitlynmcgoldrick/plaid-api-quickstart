@@ -11,6 +11,7 @@ const moment = require('moment');
 const cors = require('cors');
 const crypto = require('crypto');
 const redis = require('./clients/redis');
+const cookieParser = require('cookie-parser');
 const { SESSION_TTL_SECONDS, SESSION_REFRESH_THRESHOLD } = redis;
 
 
@@ -92,30 +93,45 @@ app.use(
 );
 app.use(bodyParser.json());
 app.use(cors());
+app.use(cookieParser());
 
 
 async function requireSession(req, res, next) {
-  const sessionId = req.cookies.session_id;
-  if (!sessionId) return res.status(401).json({ error: 'No session' });
+  if (!req.cookies || !req.cookies.session_id) {
+    next()
+    return
+  }
 
+  const sessionId = req.cookies.session_id;
   const key = `session:${sessionId}`;
   const [data, ttl] = await Promise.all([redis.get(key), redis.ttl(key)]);
-  if (!data) return res.status(401).json({ error: 'Invalid or expired session' });
+  if (!data) {
+    next()
+    return
+  }
 
   // Rolling expiry: refresh if within 15 days of expiry
   if (ttl < SESSION_REFRESH_THRESHOLD) {
     await redis.expire(key, SESSION_TTL_SECONDS);
   }
 
-  req.session = JSON.parse(data);
+  const { accessToken, itemId } = JSON.parse(data);
+  req.session = { accessToken, itemId };
   req.sessionId = sessionId;
   next();
 }
 
-app.post('/api/info', function (request, response, next) {
+app.post('/api/info', requireSession, async function (request, response, next) {
+  if (!request.session) {
+    return response.json({
+      linked: false,
+      item_id: null,
+      products: PLAID_PRODUCTS,
+    });
+  }
   response.json({
-    item_id: ITEM_ID,
-    access_token: ACCESS_TOKEN,
+    linked: !!request.session && !!request.session.accessToken,
+    item_id: !!request.session && !!request.session.accessToken && request.session.itemId || null,
     products: PLAID_PRODUCTS,
   });
 });
@@ -345,23 +361,24 @@ app.post('/api/set_access_token', function (request, response, next) {
       const redisClient = redis.getClient();
       const sessionId = crypto.randomBytes(32).toString('hex')
       const key = `session:${sessionId}`;
+      const itemId = tokenResponse.data.item_id;
 
-      console.log("setting session in redis with key", key)
-      // Store { accessToken, itemId } in Redis under session:<id> with EX SESSION_TTL_SECONDS
       await redisClient.set(key, JSON.stringify({
         accessToken: tokenResponse.data.access_token,
-        itemId: tokenResponse.data.item_id
+        itemId: itemId
       }), { EX: SESSION_TTL_SECONDS });
 
       // Set the cookie on the response
-      // Return only { item_id, error: null } — remove access_token from the response body
+      response.cookie('session_id', sessionId, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        maxAge: SESSION_TTL_SECONDS * 1000, // Convert seconds to milliseconds
+      });
 
-      ACCESS_TOKEN = tokenResponse.data.access_token;
-      ITEM_ID = tokenResponse.data.item_id;
       response.json({
         // the 'access_token' is a private token, DO NOT pass this token to the frontend in your production environment
-        access_token: ACCESS_TOKEN,
-        item_id: ITEM_ID,
+        access_token: "HIDDEN_FOR_SECURITY_REASONS",
+        item_id: itemId,
         error: null,
       });
     })

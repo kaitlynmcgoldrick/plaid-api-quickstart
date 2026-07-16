@@ -13,7 +13,7 @@ const App = () => {
     useContext(Context);
 
   const getInfo = useCallback(async () => {
-    const response = await fetch("/api/info", { method: "POST" });
+    const response = await fetch("/api/info", { method: "POST", credentials: "include" });
     if (!response.ok) {
       dispatch({ type: "SET_STATE", state: { backend: false } });
       return { paymentInitiation: false };
@@ -33,6 +33,8 @@ const App = () => {
     dispatch({
       type: "SET_STATE",
       state: {
+        linkSuccess: data.linked || false,
+        itemId: data.item_id || null,
         products: data.products,
         isPaymentInitiation: paymentInitiation,
         isCraProductsExclusively: isCraProductsExclusively,
