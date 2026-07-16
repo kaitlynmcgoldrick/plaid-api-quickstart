@@ -9,6 +9,10 @@ const express = require('express');
 const bodyParser = require('body-parser');
 const moment = require('moment');
 const cors = require('cors');
+const crypto = require('crypto');
+const redis = require('./clients/redis');
+const { SESSION_TTL_SECONDS, SESSION_REFRESH_THRESHOLD } = redis;
+
 
 const APP_PORT = process.env.APP_PORT || 8000;
 const PLAID_CLIENT_ID = process.env.PLAID_CLIENT_ID;
@@ -78,7 +82,7 @@ const configuration = new Configuration({
   },
 });
 
-const client = new PlaidApi(configuration);
+const plaid = new PlaidApi(configuration);
 
 const app = express();
 app.use(
@@ -88,6 +92,25 @@ app.use(
 );
 app.use(bodyParser.json());
 app.use(cors());
+
+
+async function requireSession(req, res, next) {
+  const sessionId = req.cookies.session_id;
+  if (!sessionId) return res.status(401).json({ error: 'No session' });
+
+  const key = `session:${sessionId}`;
+  const [data, ttl] = await Promise.all([redis.get(key), redis.ttl(key)]);
+  if (!data) return res.status(401).json({ error: 'Invalid or expired session' });
+
+  // Rolling expiry: refresh if within 15 days of expiry
+  if (ttl < SESSION_REFRESH_THRESHOLD) {
+    await redis.expire(key, SESSION_TTL_SECONDS);
+  }
+
+  req.session = JSON.parse(data);
+  req.sessionId = sessionId;
+  next();
+}
 
 app.post('/api/info', function (request, response, next) {
   response.json({
@@ -143,7 +166,7 @@ app.post('/api/create_link_token', function (request, response, next) {
         };
         configs.consumer_report_permissible_purpose = 'ACCOUNT_REVIEW_CREDIT';
       }
-      const createTokenResponse = await client.linkTokenCreate(configs);
+      const createTokenResponse = await plaid.linkTokenCreate(configs);
       prettyPrintResponse(createTokenResponse);
       response.json(createTokenResponse.data);
     })
@@ -189,7 +212,7 @@ app.post('/api/create_user_token', function (request, response, next) {
       }
 
       try {
-        const user = await client.userCreate(userRequest);
+        const user = await plaid.userCreate(userRequest);
 
         if (user.data.user_token) {
           USER_TOKEN = user.data.user_token;
@@ -201,8 +224,8 @@ app.post('/api/create_user_token', function (request, response, next) {
         response.json(user.data);
       } catch (error) {
         if (error.response && error.response.data &&
-            error.response.data.error_code === 'INVALID_FIELD' &&
-            PLAID_PRODUCTS.some(product => product.startsWith("cra_"))) {
+          error.response.data.error_code === 'INVALID_FIELD' &&
+          PLAID_PRODUCTS.some(product => product.startsWith("cra_"))) {
 
           // Retry with consumer_report_user_identity
           delete userRequest.identity;
@@ -221,7 +244,7 @@ app.post('/api/create_user_token', function (request, response, next) {
             }
           }
 
-          const retryUser = await client.userCreate(userRequest);
+          const retryUser = await plaid.userCreate(userRequest);
 
           if (retryUser.data.user_token) {
             USER_TOKEN = retryUser.data.user_token;
@@ -250,7 +273,7 @@ app.post(
     Promise.resolve()
       .then(async function () {
         const createRecipientResponse =
-          await client.paymentInitiationRecipientCreate({
+          await plaid.paymentInitiationRecipientCreate({
             name: 'Harry Potter',
             iban: 'GB33BUKB20201555555555',
             address: {
@@ -264,7 +287,7 @@ app.post(
         prettyPrintResponse(createRecipientResponse);
 
         const createPaymentResponse =
-          await client.paymentInitiationPaymentCreate({
+          await plaid.paymentInitiationPaymentCreate({
             recipient_id: recipientId,
             reference: 'paymentRef',
             amount: {
@@ -299,7 +322,7 @@ app.post(
         if (PLAID_REDIRECT_URI !== '') {
           configs.redirect_uri = PLAID_REDIRECT_URI;
         }
-        const createTokenResponse = await client.linkTokenCreate(configs);
+        const createTokenResponse = await plaid.linkTokenCreate(configs);
         prettyPrintResponse(createTokenResponse);
         response.json(createTokenResponse.data);
       })
@@ -314,10 +337,25 @@ app.post('/api/set_access_token', function (request, response, next) {
   PUBLIC_TOKEN = request.body.public_token;
   Promise.resolve()
     .then(async function () {
-      const tokenResponse = await client.itemPublicTokenExchange({
+      const tokenResponse = await plaid.itemPublicTokenExchange({
         public_token: PUBLIC_TOKEN,
       });
       prettyPrintResponse(tokenResponse);
+
+      const redisClient = redis.getClient();
+      const sessionId = crypto.randomBytes(32).toString('hex')
+      const key = `session:${sessionId}`;
+
+      console.log("setting session in redis with key", key)
+      // Store { accessToken, itemId } in Redis under session:<id> with EX SESSION_TTL_SECONDS
+      await redisClient.set(key, JSON.stringify({
+        accessToken: tokenResponse.data.access_token,
+        itemId: tokenResponse.data.item_id
+      }), { EX: SESSION_TTL_SECONDS });
+
+      // Set the cookie on the response
+      // Return only { item_id, error: null } — remove access_token from the response body
+
       ACCESS_TOKEN = tokenResponse.data.access_token;
       ITEM_ID = tokenResponse.data.item_id;
       response.json({
@@ -335,7 +373,7 @@ app.post('/api/set_access_token', function (request, response, next) {
 app.get('/api/auth', function (request, response, next) {
   Promise.resolve()
     .then(async function () {
-      const authResponse = await client.authGet({
+      const authResponse = await plaid.authGet({
         access_token: ACCESS_TOKEN,
       });
       prettyPrintResponse(authResponse);
@@ -364,7 +402,7 @@ app.get('/api/transactions', function (request, response, next) {
           access_token: ACCESS_TOKEN,
           cursor: cursor,
         };
-        const response = await client.transactionsSync(request)
+        const response = await plaid.transactionsSync(request)
         const data = response.data;
 
         // If no transactions are available yet, wait and poll the endpoint.
@@ -408,7 +446,7 @@ app.get('/api/investments_transactions', function (request, response, next) {
         end_date: endDate,
       };
       const investmentTransactionsResponse =
-        await client.investmentsTransactionsGet(configs);
+        await plaid.investmentsTransactionsGet(configs);
       prettyPrintResponse(investmentTransactionsResponse);
       response.json({
         error: null,
@@ -423,7 +461,7 @@ app.get('/api/investments_transactions', function (request, response, next) {
 app.get('/api/identity', function (request, response, next) {
   Promise.resolve()
     .then(async function () {
-      const identityResponse = await client.identityGet({
+      const identityResponse = await plaid.identityGet({
         access_token: ACCESS_TOKEN,
       });
       prettyPrintResponse(identityResponse);
@@ -437,7 +475,7 @@ app.get('/api/identity', function (request, response, next) {
 app.get('/api/balance', function (request, response, next) {
   Promise.resolve()
     .then(async function () {
-      const balanceResponse = await client.accountsBalanceGet({
+      const balanceResponse = await plaid.accountsBalanceGet({
         access_token: ACCESS_TOKEN,
       });
       prettyPrintResponse(balanceResponse);
@@ -451,7 +489,7 @@ app.get('/api/balance', function (request, response, next) {
 app.get('/api/holdings', function (request, response, next) {
   Promise.resolve()
     .then(async function () {
-      const holdingsResponse = await client.investmentsHoldingsGet({
+      const holdingsResponse = await plaid.investmentsHoldingsGet({
         access_token: ACCESS_TOKEN,
       });
       prettyPrintResponse(holdingsResponse);
@@ -465,7 +503,7 @@ app.get('/api/holdings', function (request, response, next) {
 app.get('/api/liabilities', function (request, response, next) {
   Promise.resolve()
     .then(async function () {
-      const liabilitiesResponse = await client.liabilitiesGet({
+      const liabilitiesResponse = await plaid.liabilitiesGet({
         access_token: ACCESS_TOKEN,
       });
       prettyPrintResponse(liabilitiesResponse);
@@ -481,7 +519,7 @@ app.get('/api/item', function (request, response, next) {
     .then(async function () {
       // Pull the Item - this includes information about available products,
       // billed products, webhook information, and more.
-      const itemResponse = await client.itemGet({
+      const itemResponse = await plaid.itemGet({
         access_token: ACCESS_TOKEN,
       });
       // Also pull information about the institution
@@ -489,7 +527,7 @@ app.get('/api/item', function (request, response, next) {
         institution_id: itemResponse.data.item.institution_id,
         country_codes: PLAID_COUNTRY_CODES,
       };
-      const instResponse = await client.institutionsGetById(configs);
+      const instResponse = await plaid.institutionsGetById(configs);
       prettyPrintResponse(itemResponse);
       response.json({
         item: itemResponse.data.item,
@@ -504,7 +542,7 @@ app.get('/api/item', function (request, response, next) {
 app.get('/api/accounts', function (request, response, next) {
   Promise.resolve()
     .then(async function () {
-      const accountsResponse = await client.accountsGet({
+      const accountsResponse = await plaid.accountsGet({
         access_token: ACCESS_TOKEN,
       });
       prettyPrintResponse(accountsResponse);
@@ -545,19 +583,19 @@ app.get('/api/assets', function (request, response, next) {
         days_requested: daysRequested,
         options,
       };
-      const assetReportCreateResponse = await client.assetReportCreate(configs);
+      const assetReportCreateResponse = await plaid.assetReportCreate(configs);
       prettyPrintResponse(assetReportCreateResponse);
       const assetReportToken =
         assetReportCreateResponse.data.asset_report_token;
       const getResponse = await getAssetReportWithRetries(
-        client,
+        plaid,
         assetReportToken,
       );
       const pdfRequest = {
         asset_report_token: assetReportToken,
       };
 
-      const pdfResponse = await client.assetReportPdfGet(pdfRequest, {
+      const pdfResponse = await plaid.assetReportPdfGet(pdfRequest, {
         responseType: 'arraybuffer',
       });
       prettyPrintResponse(getResponse);
@@ -573,14 +611,14 @@ app.get('/api/assets', function (request, response, next) {
 app.get('/api/statements', function (request, response, next) {
   Promise.resolve()
     .then(async function () {
-      const statementsListResponse = await client.statementsList({ access_token: ACCESS_TOKEN });
+      const statementsListResponse = await plaid.statementsList({ access_token: ACCESS_TOKEN });
       prettyPrintResponse(statementsListResponse);
       const pdfRequest = {
         access_token: ACCESS_TOKEN,
         statement_id: statementsListResponse.data.accounts[0].statements[0].statement_id
       };
 
-      const statementsDownloadResponse = await client.statementsDownload(pdfRequest, {
+      const statementsDownloadResponse = await plaid.statementsDownload(pdfRequest, {
         responseType: 'arraybuffer',
       });
       prettyPrintResponse(statementsDownloadResponse);
@@ -597,7 +635,7 @@ app.get('/api/statements', function (request, response, next) {
 app.get('/api/payment', function (request, response, next) {
   Promise.resolve()
     .then(async function () {
-      const paymentGetResponse = await client.paymentInitiationPaymentGet({
+      const paymentGetResponse = await plaid.paymentInitiationPaymentGet({
         payment_id: PAYMENT_ID,
       });
       prettyPrintResponse(paymentGetResponse);
@@ -611,7 +649,7 @@ app.get('/api/payment', function (request, response, next) {
 app.get('/api/income/verification/paystubs', function (request, response, next) {
   Promise.resolve()
     .then(async function () {
-      const paystubsGetResponse = await client.incomeVerificationPaystubsGet({
+      const paystubsGetResponse = await plaid.incomeVerificationPaystubsGet({
         access_token: ACCESS_TOKEN
       });
       prettyPrintResponse(paystubsGetResponse);
@@ -620,9 +658,13 @@ app.get('/api/income/verification/paystubs', function (request, response, next) 
     .catch(next);
 })
 
-const server = app.listen(APP_PORT, function () {
-  console.log('plaid-quickstart server listening on port ' + APP_PORT);
-});
+if (require.main === module) {
+  app.listen(APP_PORT, function () {
+    console.log('plaid-quickstart server listening on port ' + APP_PORT);
+  });
+}
+
+module.exports = { app, plaid };
 
 const prettyPrintResponse = (response) => {
   console.log(util.inspect(response.data, { colors: true, depth: 4 }));
@@ -659,12 +701,12 @@ const formatError = (error) => {
 app.get('/api/transfer_authorize', function (request, response, next) {
   Promise.resolve()
     .then(async function () {
-      const accountsResponse = await client.accountsGet({
+      const accountsResponse = await plaid.accountsGet({
         access_token: ACCESS_TOKEN,
       });
       ACCOUNT_ID = accountsResponse.data.accounts[0].account_id;
 
-      const transferAuthorizationCreateResponse = await client.transferAuthorizationCreate({
+      const transferAuthorizationCreateResponse = await plaid.transferAuthorizationCreate({
         access_token: ACCESS_TOKEN,
         account_id: ACCOUNT_ID,
         type: 'debit',
@@ -694,7 +736,7 @@ app.get('/api/transfer_authorize', function (request, response, next) {
 app.get('/api/transfer_create', function (request, response, next) {
   Promise.resolve()
     .then(async function () {
-      const transferCreateResponse = await client.transferCreate({
+      const transferCreateResponse = await plaid.transferCreate({
         access_token: ACCESS_TOKEN,
         account_id: ACCOUNT_ID,
         authorization_id: AUTHORIZATION_ID,
@@ -713,7 +755,7 @@ app.get('/api/transfer_create', function (request, response, next) {
 app.get('/api/signal_evaluate', function (request, response, next) {
   Promise.resolve()
     .then(async function () {
-      const accountsResponse = await client.accountsGet({
+      const accountsResponse = await plaid.accountsGet({
         access_token: ACCESS_TOKEN,
       });
       ACCOUNT_ID = accountsResponse.data.accounts[0].account_id;
@@ -732,7 +774,7 @@ app.get('/api/signal_evaluate', function (request, response, next) {
         signalEvaluateRequest.ruleset_key = SIGNAL_RULESET_KEY;
       }
 
-      const signalEvaluateResponse = await client.signalEvaluate(signalEvaluateRequest);
+      const signalEvaluateResponse = await plaid.signalEvaluate(signalEvaluateRequest);
       prettyPrintResponse(signalEvaluateResponse);
       response.json(signalEvaluateResponse.data);
     })
@@ -749,13 +791,13 @@ app.get('/api/cra/get_base_report', function (request, response, next) {
       const userIdentifier = USER_TOKEN || USER_ID;
       const identifierKey = USER_TOKEN ? 'user_token' : 'user_id';
 
-      const getResponse = await getCraBaseReportWithRetries(client, userIdentifier, identifierKey);
+      const getResponse = await getCraBaseReportWithRetries(plaid, userIdentifier, identifierKey);
       prettyPrintResponse(getResponse);
 
       const pdfRequest = {};
       pdfRequest[identifierKey] = userIdentifier;
 
-      const pdfResponse = await client.craCheckReportPdfGet(pdfRequest, {
+      const pdfResponse = await plaid.craCheckReportPdfGet(pdfRequest, {
         responseType: 'arraybuffer'
       });
 
@@ -792,14 +834,14 @@ app.get('/api/cra/get_income_insights', async (req, res, next) => {
       const userIdentifier = USER_TOKEN || USER_ID;
       const identifierKey = USER_TOKEN ? 'user_token' : 'user_id';
 
-      const getResponse = await getCheckInsightsWithRetries(client, userIdentifier, identifierKey)
+      const getResponse = await getCheckInsightsWithRetries(plaid, userIdentifier, identifierKey)
       prettyPrintResponse(getResponse);
 
       const pdfRequest = {};
       pdfRequest[identifierKey] = userIdentifier;
       pdfRequest.add_ons = ['cra_income_insights'];
 
-      const pdfResponse = await client.craCheckReportPdfGet(pdfRequest, {
+      const pdfResponse = await plaid.craCheckReportPdfGet(pdfRequest, {
         responseType: 'arraybuffer'
       });
 
@@ -833,7 +875,7 @@ app.get('/api/cra/get_partner_insights', async (req, res, next) => {
       const userIdentifier = USER_TOKEN || USER_ID;
       const identifierKey = USER_TOKEN ? 'user_token' : 'user_id';
 
-      const response = await getCheckParnterInsightsWithRetries(client, userIdentifier, identifierKey);
+      const response = await getCheckParnterInsightsWithRetries(plaid, userIdentifier, identifierKey);
       prettyPrintResponse(response);
 
       res.json(response.data);
